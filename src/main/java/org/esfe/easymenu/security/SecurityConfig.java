@@ -147,6 +147,12 @@ public class SecurityConfig {
                                 "/api/pedidos/codigo/*/cancelar")
                         .permitAll()
 
+                        // Reportar un producto faltante requiere personal autenticado
+                        .requestMatchers(
+                                HttpMethod.POST,
+                                "/api/pedidos/*/solicitar-reembolso")
+                        .hasAnyRole("ADMINISTRADOR", "COCINA")
+
                         // PEDIDOS - PERSONAL AUTENTICADO
                         .requestMatchers(
                                 "/api/pedidos/**")

@@ -3,11 +3,16 @@ package org.esfe.easymenu.security;
 import org.esfe.easymenu.controladores.PedidoController;
 import org.esfe.easymenu.dtos.CrearPedidoRequestDTO;
 import org.esfe.easymenu.dtos.PedidoResponseDTO;
+import org.esfe.easymenu.dtos.SolicitudReembolsoResponseDTO;
 import org.esfe.easymenu.excepcion.ConflictoIdempotenciaException;
+import org.esfe.easymenu.excepcion.ConflictoReembolsoException;
 import org.esfe.easymenu.excepcion.RecursoNoEncontradoException;
+import org.esfe.easymenu.modelos.EstadoPago;
+import org.esfe.easymenu.modelos.EstadoPedido;
 import org.esfe.easymenu.modelos.RolUsuario;
 import org.esfe.easymenu.modelos.Usuario;
 import org.esfe.easymenu.repositorios.UsuarioRepository;
+import org.esfe.easymenu.servicios.interfaces.IPagoService;
 import org.esfe.easymenu.servicios.interfaces.PedidoService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -21,6 +26,7 @@ import org.springframework.test.web.servlet.MockMvc;
 
 import java.util.Optional;
 import java.util.UUID;
+import java.time.LocalDateTime;
 
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -51,6 +57,9 @@ class PedidoPublicEndpointsAuthorizationTest {
 
     @MockBean
     private PedidoService pedidoService;
+
+    @MockBean
+    private IPagoService pagoService;
 
     @Test
     void consultaYCancelacionPorCodigoSiguenSiendoPublicas() throws Exception {
@@ -187,8 +196,107 @@ class PedidoPublicEndpointsAuthorizationTest {
                 .andExpect(status().isForbidden());
         mockMvc.perform(patch("/api/pedidos/1/cancelar"))
                 .andExpect(status().isForbidden());
+        mockMvc.perform(post("/api/pedidos/42/solicitar-reembolso")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"detallePedidoId":81,"motivo":"Producto faltante"}
+                                """))
+                .andExpect(status().isForbidden());
 
         verifyNoInteractions(pedidoService);
+        verifyNoInteractions(pagoService);
+    }
+
+    @Test
+    void soloCocinaYAdministradorPuedenSolicitarReembolso() throws Exception {
+        SolicitudReembolsoResponseDTO respuesta = new SolicitudReembolsoResponseDTO(
+                42L, 81L, EstadoPedido.PENDIENTE_REEMBOLSO, EstadoPago.COMPLETADO,
+                "Producto faltante", "cocina@easymenu.com", LocalDateTime.of(2026, 12, 2, 18, 0));
+        when(pagoService.solicitarReembolso(
+                eq(42L), any(), anyString())).thenReturn(respuesta);
+
+        for (RolUsuario role : java.util.List.of(
+                RolUsuario.COCINA, RolUsuario.ADMINISTRADOR)) {
+            String email = role.name().toLowerCase() + "@easymenu.com";
+            Usuario usuario = new Usuario(role.name(), email, "hash", role);
+            usuario.setActivo(true);
+            when(usuarioRepository.findByCorreo(email)).thenReturn(Optional.of(usuario));
+            String token = jwtUtil.generarToken(
+                    User.withUsername(email).password("unused").roles(role.name()).build());
+
+            mockMvc.perform(post("/api/pedidos/42/solicitar-reembolso")
+                            .header("Authorization", "Bearer " + token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"detallePedidoId":81,"motivo":"Producto faltante"}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.estadoPedido").value("PENDIENTE_REEMBOLSO"))
+                    .andExpect(jsonPath("$.estadoPago").value("COMPLETADO"))
+                    .andExpect(jsonPath("$.detallePedidoId").value(81));
+        }
+
+        String cashierEmail = "cajero@easymenu.com";
+        Usuario cashier = new Usuario("Cajero", cashierEmail, "hash", RolUsuario.CAJERO);
+        cashier.setActivo(true);
+        when(usuarioRepository.findByCorreo(cashierEmail)).thenReturn(Optional.of(cashier));
+        String cashierToken = jwtUtil.generarToken(
+                User.withUsername(cashierEmail).password("unused").roles("CAJERO").build());
+        mockMvc.perform(post("/api/pedidos/42/solicitar-reembolso")
+                        .header("Authorization", "Bearer " + cashierToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"detallePedidoId":81,"motivo":"Producto faltante"}
+                                """))
+                .andExpect(status().isForbidden());
+
+        verify(pagoService).solicitarReembolso(
+                eq(42L), any(), eq("cocina@easymenu.com"));
+        verify(pagoService).solicitarReembolso(
+                eq(42L), any(), eq("administrador@easymenu.com"));
+        verifyNoMoreInteractions(pagoService);
+    }
+
+    @Test
+    void solicitudDeReembolsoValidaDetalleYMotivoAntesDeInvocarElServicio() throws Exception {
+        String email = "admin@easymenu.com";
+        Usuario admin = new Usuario("Admin", email, "hash", RolUsuario.ADMINISTRADOR);
+        admin.setActivo(true);
+        when(usuarioRepository.findByCorreo(email)).thenReturn(Optional.of(admin));
+        String token = jwtUtil.generarToken(
+                User.withUsername(email).password("unused").roles("ADMINISTRADOR").build());
+
+        mockMvc.perform(post("/api/pedidos/42/solicitar-reembolso")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"detallePedidoId":0,"motivo":"%s"}
+                                """.formatted("x".repeat(256))))
+                .andExpect(status().isBadRequest());
+
+        verifyNoInteractions(pagoService);
+    }
+
+    @Test
+    void conflictoDeSolicitudDuplicadaSeExponeComo409() throws Exception {
+        String email = "cocina@easymenu.com";
+        Usuario cocina = new Usuario("Cocina", email, "hash", RolUsuario.COCINA);
+        cocina.setActivo(true);
+        when(usuarioRepository.findByCorreo(email)).thenReturn(Optional.of(cocina));
+        String token = jwtUtil.generarToken(
+                User.withUsername(email).password("unused").roles("COCINA").build());
+        when(pagoService.solicitarReembolso(eq(42L), any(), eq(email)))
+                .thenThrow(new ConflictoReembolsoException(
+                        "El pedido ya tiene una solicitud de reembolso"));
+
+        mockMvc.perform(post("/api/pedidos/42/solicitar-reembolso")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"detallePedidoId":81,"motivo":"Producto faltante"}
+                                """))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.estado").value(409));
     }
 
     @Test

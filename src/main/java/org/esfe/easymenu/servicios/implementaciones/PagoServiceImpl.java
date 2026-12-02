@@ -3,9 +3,13 @@ package org.esfe.easymenu.servicios.implementaciones;
 import org.esfe.easymenu.dtos.PagoDTO;
 import org.esfe.easymenu.dtos.ProcesarPagoDTO;
 import org.esfe.easymenu.dtos.ResumenVentasResponseDTO;
+import org.esfe.easymenu.dtos.SolicitarReembolsoRequestDTO;
+import org.esfe.easymenu.dtos.SolicitudReembolsoResponseDTO;
+import org.esfe.easymenu.excepcion.ConflictoReembolsoException;
 import org.esfe.easymenu.excepcion.RecursoNoEncontradoException;
 import org.esfe.easymenu.excepcion.ReglaNegocioException;
 import org.esfe.easymenu.modelos.*;
+import org.esfe.easymenu.repositorios.DetallePedidoRepository;
 import org.esfe.easymenu.repositorios.PagoRepository;
 import org.esfe.easymenu.repositorios.PedidoRepository;
 import org.esfe.easymenu.servicios.interfaces.IPagoService;
@@ -27,6 +31,9 @@ public class PagoServiceImpl implements IPagoService {
 
     @Autowired
     private PedidoRepository pedidoRepository;
+
+    @Autowired
+    private DetallePedidoRepository detallePedidoRepository;
 
     @Override
     @Transactional // HU-5: Garantiza integridad transaccional entre Pedido y Pago
@@ -139,6 +146,71 @@ public class PagoServiceImpl implements IPagoService {
     }
 
     @Override
+    @Transactional
+    public SolicitudReembolsoResponseDTO solicitarReembolso(
+            Long pedidoId, SolicitarReembolsoRequestDTO solicitud, String solicitadoPor) {
+        Pedido pedido = pedidoRepository.buscarPorIdConBloqueo(pedidoId)
+                .orElseThrow(() -> new RecursoNoEncontradoException(
+                        "Pedido no encontrado con el ID: " + pedidoId));
+
+        Pago pago = pagoRepository.buscarPorPedidoIdConBloqueo(pedidoId)
+                .orElseThrow(() -> new ReglaNegocioException(
+                        "Solo se puede solicitar reembolso para un pedido con pago completado"));
+
+        if (pedido.getEstado() == EstadoPedido.PENDIENTE_REEMBOLSO
+                || pago.getFechaSolicitudReembolso() != null) {
+            throw new ConflictoReembolsoException(
+                    "El pedido ya tiene una solicitud de reembolso");
+        }
+
+        boolean estadoPagadoActivo = pedido.getEstado() == EstadoPedido.RECIBIDO
+                || pedido.getEstado() == EstadoPedido.EN_PREPARACION
+                || pedido.getEstado() == EstadoPedido.LISTO
+                || pedido.getEstado() == EstadoPedido.ENTREGADO;
+        if (!estadoPagadoActivo || pago.getEstado() != EstadoPago.COMPLETADO) {
+            throw new ReglaNegocioException(
+                    "Solo se puede solicitar reembolso para un pedido pagado y activo");
+        }
+
+        if (solicitud == null || solicitud.detallePedidoId() == null) {
+            throw new ReglaNegocioException("Debe indicar el detalle del producto faltante");
+        }
+        DetallePedido detalle = detallePedidoRepository
+                .findByIdAndPedidoId(solicitud.detallePedidoId(), pedidoId)
+                .orElseThrow(() -> new ReglaNegocioException(
+                        "El detalle indicado no pertenece al pedido"));
+
+        String motivo = solicitud.motivo() == null ? "" : solicitud.motivo().trim();
+        if (motivo.isEmpty()) {
+            throw new ReglaNegocioException("Debe indicar el motivo de la solicitud");
+        }
+        if (motivo.length() > Pago.MAX_MOTIVO_REEMBOLSO_LENGTH) {
+            throw new ReglaNegocioException("El motivo no puede superar 255 caracteres");
+        }
+        if (solicitadoPor == null || solicitadoPor.isBlank() || solicitadoPor.length() > 150) {
+            throw new ReglaNegocioException("No se pudo identificar al usuario solicitante");
+        }
+
+        LocalDateTime fechaSolicitud = LocalDateTime.now();
+        pago.setDetalleFaltante(detalle);
+        pago.setMotivoSolicitudReembolso(motivo);
+        pago.setSolicitadoPor(solicitadoPor);
+        pago.setFechaSolicitudReembolso(fechaSolicitud);
+        pedido.setEstado(EstadoPedido.PENDIENTE_REEMBOLSO);
+        pedidoRepository.save(pedido);
+        pagoRepository.save(pago);
+
+        return new SolicitudReembolsoResponseDTO(
+                pedido.getId(),
+                detalle.getId(),
+                pedido.getEstado(),
+                pago.getEstado(),
+                motivo,
+                solicitadoPor,
+                fechaSolicitud);
+    }
+
+    @Override
     @Transactional(readOnly = true)
     public ResumenVentasResponseDTO obtenerResumenVentas(LocalDate fecha) {
         LocalDateTime inicio = fecha.atStartOfDay();
@@ -185,8 +257,20 @@ public class PagoServiceImpl implements IPagoService {
         dto.setCambio(pago.getCambio());
         dto.setMetodoPago(pago.getMetodoPago());
         dto.setEstado(pago.getEstado());
+        dto.setEstadoPedido(pago.getPedido().getEstado());
         dto.setFechaHora(pago.getFechaHora());
         dto.setMotivoReembolso(pago.getMotivoReembolso());
+        DetallePedido detalleFaltante = pago.getDetalleFaltante();
+        if (detalleFaltante != null) {
+            dto.setDetalleFaltanteId(detalleFaltante.getId());
+            if (detalleFaltante.getProducto() != null) {
+                dto.setProductoFaltanteId(detalleFaltante.getProducto().getId());
+                dto.setProductoFaltanteNombre(detalleFaltante.getProducto().getNombre());
+            }
+        }
+        dto.setMotivoSolicitudReembolso(pago.getMotivoSolicitudReembolso());
+        dto.setSolicitadoPor(pago.getSolicitadoPor());
+        dto.setFechaSolicitudReembolso(pago.getFechaSolicitudReembolso());
         return dto;
     }
 }

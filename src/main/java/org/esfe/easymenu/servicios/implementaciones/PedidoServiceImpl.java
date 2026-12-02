@@ -545,7 +545,7 @@ public class PedidoServiceImpl implements PedidoService {
 
                                 if (d.getProducto() != null) {
                                     ddto.setProductoId(
-                                            d.getProducto().getId()
+                                            consultaPublica ? null : d.getProducto().getId()
                                     );
 
                                     ddto.setProductoNombre(

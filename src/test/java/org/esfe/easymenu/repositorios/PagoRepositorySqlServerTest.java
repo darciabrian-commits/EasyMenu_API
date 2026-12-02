@@ -3,6 +3,7 @@ package org.esfe.easymenu.repositorios;
 import org.esfe.easymenu.modelos.EstadoPago;
 import org.esfe.easymenu.modelos.EstadoPedido;
 import org.esfe.easymenu.modelos.MetodoPago;
+import org.esfe.easymenu.modelos.DetallePedido;
 import org.esfe.easymenu.modelos.Pago;
 import org.esfe.easymenu.modelos.Pedido;
 import org.esfe.easymenu.modelos.Producto;
@@ -11,6 +12,8 @@ import org.esfe.easymenu.repositorios.ProductoRepository;
 import org.esfe.easymenu.servicios.implementaciones.PagoServiceImpl;
 import org.esfe.easymenu.servicios.implementaciones.PedidoServiceImpl;
 import org.esfe.easymenu.dtos.ProcesarPagoDTO;
+import org.esfe.easymenu.dtos.SolicitarReembolsoRequestDTO;
+import org.esfe.easymenu.excepcion.ConflictoReembolsoException;
 import org.esfe.easymenu.excepcion.RecursoNoEncontradoException;
 import org.esfe.easymenu.excepcion.ReglaNegocioException;
 import org.junit.jupiter.api.Test;
@@ -281,6 +284,163 @@ class PagoRepositorySqlServerTest {
     }
 
     @Test
+    void solicitudDeProductoFaltanteSeResuelveConReembolsoCompleto() {
+        Pago pago = crearPagoConDetalle(new BigDecimal("25.00"));
+        Long pagoId = pago.getId();
+        Long pedidoId = pago.getPedido().getId();
+        Long detalleId = pago.getPedido().getDetalles().get(0).getId();
+
+        var solicitud = pagoService.solicitarReembolso(
+                pedidoId,
+                new SolicitarReembolsoRequestDTO(detalleId, "Producto agotado"),
+                "cocina@easymenu.com");
+
+        assertEquals(EstadoPedido.PENDIENTE_REEMBOLSO, solicitud.estadoPedido());
+        assertEquals(EstadoPago.COMPLETADO, solicitud.estadoPago());
+        assertEquals(EstadoPedido.PENDIENTE_REEMBOLSO,
+                pedidoRepository.findById(pedidoId).orElseThrow().getEstado());
+        assertEquals(EstadoPago.COMPLETADO,
+                pagoRepository.findById(pagoId).orElseThrow().getEstado());
+        assertEquals(detalleId, jdbcTemplate.queryForObject(
+                "SELECT detalle_faltante_id FROM pagos WHERE id = ?",
+                Long.class, pagoId));
+        PagoDTO recuperado = pagoService.obtenerPorId(pagoId);
+        assertEquals(pedidoId, recuperado.getPedidoId());
+        assertEquals(EstadoPedido.PENDIENTE_REEMBOLSO, recuperado.getEstadoPedido());
+        assertEquals(EstadoPago.COMPLETADO, recuperado.getEstado());
+        assertEquals(detalleId, recuperado.getDetalleFaltanteId());
+        assertEquals(pago.getPedido().getDetalles().get(0).getProducto().getId(),
+                recuperado.getProductoFaltanteId());
+        assertEquals("Producto para solicitud HU-13", recuperado.getProductoFaltanteNombre());
+        assertEquals("Producto agotado", recuperado.getMotivoSolicitudReembolso());
+        assertEquals("cocina@easymenu.com", recuperado.getSolicitadoPor());
+        assertNotNull(recuperado.getFechaSolicitudReembolso());
+
+        for (EstadoPedido estado : new EstadoPedido[] {
+                EstadoPedido.EN_PREPARACION, EstadoPedido.LISTO,
+                EstadoPedido.ENTREGADO, EstadoPedido.REEMBOLSADO
+        }) {
+            assertThrows(ReglaNegocioException.class,
+                    () -> pedidoService.cambiarEstado(pedidoId, estado));
+        }
+        assertEquals(EstadoPedido.PENDIENTE_REEMBOLSO,
+                pedidoRepository.findById(pedidoId).orElseThrow().getEstado());
+
+        pagoService.reembolsarPago(pagoId, "Reembolso autorizado por Caja");
+
+        assertEquals(EstadoPedido.REEMBOLSADO,
+                pedidoRepository.findById(pedidoId).orElseThrow().getEstado());
+        Pago pagoFinal = pagoRepository.findById(pagoId).orElseThrow();
+        assertEquals(EstadoPago.REEMBOLSADO, pagoFinal.getEstado());
+        assertEquals("Producto agotado", pagoFinal.getMotivoSolicitudReembolso());
+        assertEquals("Reembolso autorizado por Caja", pagoFinal.getMotivoReembolso());
+        assertEquals("cocina@easymenu.com", pagoFinal.getSolicitadoPor());
+    }
+
+    @Test
+    void solicitudPrimeroBloqueaTransicionesPosterioresDelPedido() throws Exception {
+        Pago pago = crearPagoConDetalle(new BigDecimal("25.00"));
+        Long pedidoId = pago.getPedido().getId();
+        Long detalleId = pago.getPedido().getDetalles().get(0).getId();
+        SolicitarReembolsoRequestDTO solicitud =
+                new SolicitarReembolsoRequestDTO(detalleId, "Producto agotado");
+
+        ejecutarConPrimeraOperacionRetenida(
+                () -> pagoService.solicitarReembolso(pedidoId, solicitud, "cocina@easymenu.com"),
+                () -> assertThrows(ReglaNegocioException.class,
+                        () -> pedidoService.cambiarEstado(
+                                pedidoId, EstadoPedido.EN_PREPARACION)));
+
+        assertEquals(EstadoPedido.PENDIENTE_REEMBOLSO,
+                pedidoRepository.findById(pedidoId).orElseThrow().getEstado());
+        assertEquals(EstadoPago.COMPLETADO,
+                pagoRepository.findByPedidoId(pedidoId).orElseThrow().getEstado());
+    }
+
+    @Test
+    void cambioDeEstadoPrimeroSeSerializaAntesDeLaSolicitud() throws Exception {
+        Pago pago = crearPagoConDetalle(new BigDecimal("25.00"));
+        Long pedidoId = pago.getPedido().getId();
+        Long detalleId = pago.getPedido().getDetalles().get(0).getId();
+        SolicitarReembolsoRequestDTO solicitud =
+                new SolicitarReembolsoRequestDTO(detalleId, "Producto agotado");
+
+        ejecutarConPrimeraOperacionRetenida(
+                () -> pedidoService.cambiarEstado(pedidoId, EstadoPedido.EN_PREPARACION),
+                () -> pagoService.solicitarReembolso(pedidoId, solicitud, "cocina@easymenu.com"));
+
+        assertEquals(EstadoPedido.PENDIENTE_REEMBOLSO,
+                pedidoRepository.findById(pedidoId).orElseThrow().getEstado());
+        assertEquals(EstadoPago.COMPLETADO,
+                pagoRepository.findByPedidoId(pedidoId).orElseThrow().getEstado());
+    }
+
+    @Test
+    void solicitudPrimeroSeResuelveSinDesincronizarElPago() throws Exception {
+        Pago pago = crearPagoConDetalle(new BigDecimal("25.00"));
+        Long pagoId = pago.getId();
+        Long pedidoId = pago.getPedido().getId();
+        Long detalleId = pago.getPedido().getDetalles().get(0).getId();
+        SolicitarReembolsoRequestDTO solicitud =
+                new SolicitarReembolsoRequestDTO(detalleId, "Producto agotado");
+
+        ejecutarConPrimeraOperacionRetenida(
+                () -> pagoService.solicitarReembolso(pedidoId, solicitud, "cocina@easymenu.com"),
+                () -> pagoService.reembolsarPago(pagoId, "Reembolso autorizado"));
+
+        assertEquals(EstadoPedido.REEMBOLSADO,
+                pedidoRepository.findById(pedidoId).orElseThrow().getEstado());
+        assertEquals(EstadoPago.REEMBOLSADO,
+                pagoRepository.findById(pagoId).orElseThrow().getEstado());
+    }
+
+    @Test
+    void resolucionPrimeroHaceQueLaSolicitudPosteriorSeaRechazada() throws Exception {
+        Pago pago = crearPagoConDetalle(new BigDecimal("25.00"));
+        Long pagoId = pago.getId();
+        Long pedidoId = pago.getPedido().getId();
+        Long detalleId = pago.getPedido().getDetalles().get(0).getId();
+        SolicitarReembolsoRequestDTO solicitud =
+                new SolicitarReembolsoRequestDTO(detalleId, "Producto agotado");
+
+        ejecutarConPrimeraOperacionRetenida(
+                () -> pagoService.reembolsarPago(pagoId, "Reembolso manual"),
+                () -> assertThrows(ReglaNegocioException.class,
+                        () -> pagoService.solicitarReembolso(
+                                pedidoId, solicitud, "cocina@easymenu.com")));
+
+        assertEquals(EstadoPedido.REEMBOLSADO,
+                pedidoRepository.findById(pedidoId).orElseThrow().getEstado());
+        assertEquals(EstadoPago.REEMBOLSADO,
+                pagoRepository.findById(pagoId).orElseThrow().getEstado());
+    }
+
+    @Test
+    void dosSolicitudesConcurrentesDelMismoPedidoSoloAceptanLaPrimera() throws Exception {
+        Pago pago = crearPagoConDetalle(new BigDecimal("25.00"));
+        Long pagoId = pago.getId();
+        Long pedidoId = pago.getPedido().getId();
+        Long detalleId = pago.getPedido().getDetalles().get(0).getId();
+        SolicitarReembolsoRequestDTO solicitud =
+                new SolicitarReembolsoRequestDTO(detalleId, "Producto agotado");
+
+        ejecutarConPrimeraOperacionRetenida(
+                () -> {
+                    pagoService.solicitarReembolso(pedidoId, solicitud, "cocina@easymenu.com");
+                    entityManager.flush();
+                },
+                () -> assertThrows(ConflictoReembolsoException.class,
+                        () -> pagoService.solicitarReembolso(
+                                pedidoId, solicitud, "administrador@easymenu.com")));
+
+        assertEquals(EstadoPedido.PENDIENTE_REEMBOLSO,
+                pedidoRepository.findById(pedidoId).orElseThrow().getEstado());
+        Pago pagoFinal = pagoRepository.findById(pagoId).orElseThrow();
+        assertEquals(EstadoPago.COMPLETADO, pagoFinal.getEstado());
+        assertEquals("cocina@easymenu.com", pagoFinal.getSolicitadoPor());
+    }
+
+    @Test
     void reembolsoPrimeroImpideQueUnCambioDeEstadoPosteriorLoSobrescriba() throws Exception {
         Pago pago = crearPago(new BigDecimal("25.00"), EstadoPago.COMPLETADO);
         Long pagoId = pago.getId();
@@ -518,6 +678,31 @@ class PagoRepositorySqlServerTest {
         pago.setMontoTotal(monto);
         pago.setMetodoPago(MetodoPago.EFECTIVO);
         pago.setEstado(estado);
+        return pagoRepository.saveAndFlush(pago);
+    }
+
+    private Pago crearPagoConDetalle(BigDecimal monto) {
+        Producto producto = new Producto();
+        producto.setNombre("Producto para solicitud HU-13");
+        producto.setPrecio(monto);
+        producto.setDisponible(true);
+        producto.setActivo(true);
+        producto = productoRepository.saveAndFlush(producto);
+
+        Pedido pedido = crearPedido(EstadoPedido.RECIBIDO, LocalDateTime.now());
+        DetallePedido detalle = new DetallePedido();
+        detalle.setProducto(producto);
+        detalle.setCantidad(1);
+        detalle.setPrecioUnitario(monto);
+        detalle.setSubtotal(monto);
+        pedido.agregarDetalle(detalle);
+        pedido = pedidoRepository.saveAndFlush(pedido);
+
+        Pago pago = new Pago();
+        pago.setPedido(pedido);
+        pago.setMontoTotal(monto);
+        pago.setMetodoPago(MetodoPago.EFECTIVO);
+        pago.setEstado(EstadoPago.COMPLETADO);
         return pagoRepository.saveAndFlush(pago);
     }
 }

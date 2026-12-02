@@ -4,6 +4,7 @@ import org.esfe.easymenu.controladores.PagoController;
 import org.esfe.easymenu.dtos.PagoDTO;
 import org.esfe.easymenu.dtos.ResumenVentasResponseDTO;
 import org.esfe.easymenu.modelos.EstadoPago;
+import org.esfe.easymenu.modelos.EstadoPedido;
 import org.esfe.easymenu.modelos.RolUsuario;
 import org.esfe.easymenu.modelos.Usuario;
 import org.esfe.easymenu.repositorios.UsuarioRepository;
@@ -20,6 +21,7 @@ import org.springframework.test.web.servlet.MockMvc;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
 
@@ -102,6 +104,37 @@ class ResumenVentasEndpointAuthorizationTest {
                 .andExpect(status().isForbidden());
 
         verify(pagoService, org.mockito.Mockito.times(2)).obtenerTodos();
+    }
+
+    @Test
+    void listadoAdministrativoPermiteRecuperarUnaSolicitudPendiente() throws Exception {
+        PagoDTO solicitud = new PagoDTO();
+        solicitud.setId(15L);
+        solicitud.setPedidoId(42L);
+        solicitud.setEstado(EstadoPago.COMPLETADO);
+        solicitud.setEstadoPedido(EstadoPedido.PENDIENTE_REEMBOLSO);
+        solicitud.setDetalleFaltanteId(81L);
+        solicitud.setProductoFaltanteId(7L);
+        solicitud.setProductoFaltanteNombre("Producto faltante");
+        solicitud.setMotivoSolicitudReembolso("Agotado en cocina");
+        solicitud.setSolicitadoPor("cocina@easymenu.com");
+        solicitud.setFechaSolicitudReembolso(LocalDateTime.of(2026, 12, 2, 18, 0));
+        when(pagoService.obtenerTodos()).thenReturn(List.of(solicitud));
+
+        mockMvc.perform(get("/api/pagos")
+                        .header("Authorization", bearer(tokenFor(RolUsuario.CAJERO))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].pedidoId").value(42))
+                .andExpect(jsonPath("$[0].id").value(15))
+                .andExpect(jsonPath("$[0].estadoPedido").value("PENDIENTE_REEMBOLSO"))
+                .andExpect(jsonPath("$[0].estado").value("COMPLETADO"))
+                .andExpect(jsonPath("$[0].detalleFaltanteId").value(81))
+                .andExpect(jsonPath("$[0].productoFaltanteId").value(7))
+                .andExpect(jsonPath("$[0].productoFaltanteNombre").value("Producto faltante"))
+                .andExpect(jsonPath("$[0].motivoSolicitudReembolso").value("Agotado en cocina"))
+                .andExpect(jsonPath("$[0].solicitadoPor").value("cocina@easymenu.com"))
+                .andExpect(jsonPath("$[0].fechaSolicitudReembolso")
+                        .value("2026-12-02T18:00:00"));
     }
 
     @Test
@@ -196,6 +229,34 @@ class ResumenVentasEndpointAuthorizationTest {
                 .andExpect(jsonPath("$.motivoReembolso").value(motivo));
 
         verify(pagoService).reembolsarPago(9L, motivo);
+    }
+
+    @Test
+    void reembolsoManualSoloEstaDisponibleParaCajeroYAdministrador() throws Exception {
+        PagoDTO pago = new PagoDTO();
+        pago.setId(9L);
+        pago.setEstado(EstadoPago.REEMBOLSADO);
+        when(pagoService.reembolsarPago(9L, "Reembolso autorizado"))
+                .thenReturn(pago);
+
+        for (RolUsuario role : List.of(RolUsuario.ADMINISTRADOR, RolUsuario.CAJERO)) {
+            mockMvc.perform(patch("/api/pagos/9/reembolsar")
+                            .param("motivo", "Reembolso autorizado")
+                            .header("Authorization", bearer(tokenFor(role))))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.estado").value("REEMBOLSADO"));
+        }
+
+        mockMvc.perform(patch("/api/pagos/9/reembolsar")
+                        .param("motivo", "Reembolso autorizado")
+                        .header("Authorization", bearer(tokenFor(RolUsuario.COCINA))))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(patch("/api/pagos/9/reembolsar")
+                        .param("motivo", "Reembolso autorizado"))
+                .andExpect(status().isForbidden());
+
+        verify(pagoService, org.mockito.Mockito.times(2))
+                .reembolsarPago(9L, "Reembolso autorizado");
     }
 
     private String tokenFor(RolUsuario role) {

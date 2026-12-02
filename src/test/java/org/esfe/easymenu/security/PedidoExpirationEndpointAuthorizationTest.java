@@ -4,6 +4,7 @@ import org.esfe.easymenu.controladores.PedidoController;
 import org.esfe.easymenu.modelos.RolUsuario;
 import org.esfe.easymenu.modelos.Usuario;
 import org.esfe.easymenu.repositorios.UsuarioRepository;
+import org.esfe.easymenu.servicios.interfaces.IPagoService;
 import org.esfe.easymenu.servicios.interfaces.PedidoService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -45,6 +46,9 @@ class PedidoExpirationEndpointAuthorizationTest {
 
     @MockBean
     private PedidoService pedidoService;
+
+    @MockBean
+    private IPagoService pagoService;
 
     @Test
     void endpointDeExpiracionNoExisteParaRolesDePersonalAutenticados() throws Exception {

@@ -193,9 +193,32 @@ class PedidoServiceImplTest {
         assertNull(response.getId());
         assertNull(response.getClienteOMesa());
         assertNull(response.getDetalles().get(0).getId());
+        assertNull(response.getDetalles().get(0).getProductoId());
         assertNull(response.getDetalles().get(0).getNotas());
         assertEquals("Producto 7", response.getDetalles().get(0).getProductoNombre());
         verify(pedidoRepository).findByCodigoCorto("ABC123");
+    }
+
+    @Test
+    void consultaAdministrativaDevuelveElIdDelDetalleSeparadoDelProducto() {
+        Pedido pedido = pedido(EstadoPedido.RECIBIDO, LocalDateTime.now());
+        pedido.setId(42L);
+        Producto producto = producto(7L);
+        DetallePedido detalle = new DetallePedido();
+        detalle.setId(19L);
+        detalle.setProducto(producto);
+        detalle.setCantidad(1);
+        detalle.setPrecioUnitario(new BigDecimal("12.50"));
+        detalle.setSubtotal(new BigDecimal("12.50"));
+        pedido.setDetalles(new ArrayList<>(List.of(detalle)));
+        when(pedidoRepository.findById(42L)).thenReturn(Optional.of(pedido));
+
+        PedidoResponseDTO response = pedidoService.obtenerPorId(42L);
+
+        assertEquals(19L, response.getDetalles().get(0).getId());
+        assertEquals(7L, response.getDetalles().get(0).getProductoId());
+        assertTrue(!response.getDetalles().get(0).getId()
+                .equals(response.getDetalles().get(0).getProductoId()));
     }
 
     @Test

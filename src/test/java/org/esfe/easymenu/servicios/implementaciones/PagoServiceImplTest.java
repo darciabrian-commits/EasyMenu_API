@@ -2,13 +2,17 @@ package org.esfe.easymenu.servicios.implementaciones;
 
 import jakarta.persistence.LockModeType;
 import org.esfe.easymenu.dtos.ProcesarPagoDTO;
+import org.esfe.easymenu.dtos.SolicitarReembolsoRequestDTO;
+import org.esfe.easymenu.excepcion.ConflictoReembolsoException;
 import org.esfe.easymenu.excepcion.ReglaNegocioException;
 import org.esfe.easymenu.excepcion.RecursoNoEncontradoException;
+import org.esfe.easymenu.modelos.DetallePedido;
 import org.esfe.easymenu.modelos.EstadoPago;
 import org.esfe.easymenu.modelos.EstadoPedido;
 import org.esfe.easymenu.modelos.MetodoPago;
 import org.esfe.easymenu.modelos.Pago;
 import org.esfe.easymenu.modelos.Pedido;
+import org.esfe.easymenu.repositorios.DetallePedidoRepository;
 import org.esfe.easymenu.repositorios.PagoRepository;
 import org.esfe.easymenu.repositorios.PedidoRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -35,15 +39,18 @@ class PagoServiceImplTest {
 
     private PagoRepository pagoRepository;
     private PedidoRepository pedidoRepository;
+    private DetallePedidoRepository detallePedidoRepository;
     private PagoServiceImpl pagoService;
 
     @BeforeEach
     void setUp() {
         pagoRepository = mock(PagoRepository.class);
         pedidoRepository = mock(PedidoRepository.class);
+        detallePedidoRepository = mock(DetallePedidoRepository.class);
         pagoService = new PagoServiceImpl();
         ReflectionTestUtils.setField(pagoService, "pagoRepository", pagoRepository);
         ReflectionTestUtils.setField(pagoService, "pedidoRepository", pedidoRepository);
+        ReflectionTestUtils.setField(pagoService, "detallePedidoRepository", detallePedidoRepository);
     }
 
     @Test
@@ -248,6 +255,153 @@ class PagoServiceImplTest {
 
         assertThrows(RecursoNoEncontradoException.class,
                 () -> pagoService.reembolsarPago(404L, "Motivo"));
+
+        verify(pedidoRepository, never()).save(any(Pedido.class));
+        verify(pagoRepository, never()).save(any(Pago.class));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = EstadoPedido.class, names = {
+            "RECIBIDO", "EN_PREPARACION", "LISTO", "ENTREGADO"
+    })
+    void solicitaReembolsoParaPedidoPagadoYGuardaElDetalleYElSolicitante(EstadoPedido estado) {
+        Pedido pedido = pedido(estado);
+        Pago pago = pago(EstadoPago.COMPLETADO);
+        pago.setPedido(pedido);
+        DetallePedido detalle = new DetallePedido();
+        detalle.setId(81L);
+        when(pedidoRepository.buscarPorIdConBloqueo(2L)).thenReturn(Optional.of(pedido));
+        when(pagoRepository.buscarPorPedidoIdConBloqueo(2L)).thenReturn(Optional.of(pago));
+        when(detallePedidoRepository.findByIdAndPedidoId(81L, 2L))
+                .thenReturn(Optional.of(detalle));
+        when(pagoRepository.save(pago)).thenReturn(pago);
+
+        var response = pagoService.solicitarReembolso(
+                2L, new SolicitarReembolsoRequestDTO(81L, "  Producto faltante  "),
+                "cocina@easymenu.com");
+
+        assertEquals(EstadoPedido.PENDIENTE_REEMBOLSO, pedido.getEstado());
+        assertEquals(EstadoPago.COMPLETADO, pago.getEstado());
+        assertEquals(detalle, pago.getDetalleFaltante());
+        assertEquals("Producto faltante", pago.getMotivoSolicitudReembolso());
+        assertEquals("cocina@easymenu.com", pago.getSolicitadoPor());
+        assertNotNull(pago.getFechaSolicitudReembolso());
+        assertEquals(EstadoPedido.PENDIENTE_REEMBOLSO, response.estadoPedido());
+        assertEquals(EstadoPago.COMPLETADO, response.estadoPago());
+        verify(pedidoRepository).save(pedido);
+        verify(pagoRepository).save(pago);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = EstadoPedido.class, mode = EnumSource.Mode.EXCLUDE, names = {
+            "RECIBIDO", "EN_PREPARACION", "LISTO", "ENTREGADO", "PENDIENTE_REEMBOLSO"
+    })
+    void rechazaSolicitudesEnEstadosNoPagadosOFinales(EstadoPedido estado) {
+        Pedido pedido = pedido(estado);
+        Pago pago = pago(EstadoPago.COMPLETADO);
+        pago.setPedido(pedido);
+        when(pedidoRepository.buscarPorIdConBloqueo(2L)).thenReturn(Optional.of(pedido));
+        when(pagoRepository.buscarPorPedidoIdConBloqueo(2L)).thenReturn(Optional.of(pago));
+
+        assertThrows(ReglaNegocioException.class,
+                () -> pagoService.solicitarReembolso(
+                        2L, new SolicitarReembolsoRequestDTO(81L, "Falta producto"),
+                        "cocina@easymenu.com"));
+
+        assertEquals(estado, pedido.getEstado());
+        verifyNoInteractions(detallePedidoRepository);
+        verify(pedidoRepository, never()).save(any(Pedido.class));
+        verify(pagoRepository, never()).save(any(Pago.class));
+    }
+
+    @Test
+    void rechazaSolicitudSinPagoCompletado() {
+        Pedido pedido = pedido(EstadoPedido.RECIBIDO);
+        when(pedidoRepository.buscarPorIdConBloqueo(2L)).thenReturn(Optional.of(pedido));
+        when(pagoRepository.buscarPorPedidoIdConBloqueo(2L)).thenReturn(Optional.empty());
+
+        assertThrows(ReglaNegocioException.class,
+                () -> pagoService.solicitarReembolso(
+                        2L, new SolicitarReembolsoRequestDTO(81L, "Falta producto"),
+                        "cocina@easymenu.com"));
+
+        verifyNoInteractions(detallePedidoRepository);
+        verify(pedidoRepository, never()).save(any(Pedido.class));
+    }
+
+    @Test
+    void rechazaPagoExistenteQueNoEsteCompletado() {
+        Pedido pedido = pedido(EstadoPedido.RECIBIDO);
+        Pago pago = pago(EstadoPago.CANCELADO);
+        pago.setPedido(pedido);
+        when(pedidoRepository.buscarPorIdConBloqueo(2L)).thenReturn(Optional.of(pedido));
+        when(pagoRepository.buscarPorPedidoIdConBloqueo(2L)).thenReturn(Optional.of(pago));
+
+        assertThrows(ReglaNegocioException.class,
+                () -> pagoService.solicitarReembolso(
+                        2L, new SolicitarReembolsoRequestDTO(81L, "Falta producto"),
+                        "cocina@easymenu.com"));
+
+        verifyNoInteractions(detallePedidoRepository);
+        verify(pedidoRepository, never()).save(any(Pedido.class));
+        verify(pagoRepository, never()).save(any(Pago.class));
+    }
+
+    @Test
+    void rechazaDetalleQueNoPerteneceAlPedido() {
+        Pedido pedido = pedido(EstadoPedido.RECIBIDO);
+        Pago pago = pago(EstadoPago.COMPLETADO);
+        pago.setPedido(pedido);
+        when(pedidoRepository.buscarPorIdConBloqueo(2L)).thenReturn(Optional.of(pedido));
+        when(pagoRepository.buscarPorPedidoIdConBloqueo(2L)).thenReturn(Optional.of(pago));
+        when(detallePedidoRepository.findByIdAndPedidoId(99L, 2L)).thenReturn(Optional.empty());
+
+        assertThrows(ReglaNegocioException.class,
+                () -> pagoService.solicitarReembolso(
+                        2L, new SolicitarReembolsoRequestDTO(99L, "Falta producto"),
+                        "cocina@easymenu.com"));
+
+        assertEquals(EstadoPedido.RECIBIDO, pedido.getEstado());
+        verify(pedidoRepository, never()).save(any(Pedido.class));
+        verify(pagoRepository, never()).save(any(Pago.class));
+    }
+
+    @Test
+    void rechazaSolicitudesDuplicadasAntesDeModificarElPago() {
+        Pedido pedido = pedido(EstadoPedido.PENDIENTE_REEMBOLSO);
+        Pago pago = pago(EstadoPago.COMPLETADO);
+        pago.setPedido(pedido);
+        when(pedidoRepository.buscarPorIdConBloqueo(2L)).thenReturn(Optional.of(pedido));
+        when(pagoRepository.buscarPorPedidoIdConBloqueo(2L)).thenReturn(Optional.of(pago));
+
+        assertThrows(ConflictoReembolsoException.class,
+                () -> pagoService.solicitarReembolso(
+                        2L, new SolicitarReembolsoRequestDTO(81L, "Segundo reporte"),
+                        "cocina@easymenu.com"));
+
+        verifyNoInteractions(detallePedidoRepository);
+        verify(pedidoRepository, never()).save(any(Pedido.class));
+        verify(pagoRepository, never()).save(any(Pago.class));
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"", " ", "   "})
+    void rechazaMotivoDeSolicitudEnBlanco(String motivo) {
+        Pedido pedido = pedido(EstadoPedido.RECIBIDO);
+        Pago pago = pago(EstadoPago.COMPLETADO);
+        pago.setPedido(pedido);
+        DetallePedido detalle = new DetallePedido();
+        detalle.setId(81L);
+        when(pedidoRepository.buscarPorIdConBloqueo(2L)).thenReturn(Optional.of(pedido));
+        when(pagoRepository.buscarPorPedidoIdConBloqueo(2L)).thenReturn(Optional.of(pago));
+        when(detallePedidoRepository.findByIdAndPedidoId(81L, 2L))
+                .thenReturn(Optional.of(detalle));
+
+        assertThrows(ReglaNegocioException.class,
+                () -> pagoService.solicitarReembolso(
+                        2L, new SolicitarReembolsoRequestDTO(81L, motivo),
+                        "cocina@easymenu.com"));
 
         verify(pedidoRepository, never()).save(any(Pedido.class));
         verify(pagoRepository, never()).save(any(Pago.class));

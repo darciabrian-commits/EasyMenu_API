@@ -24,6 +24,10 @@ public interface PagoRepository extends JpaRepository<Pago, Long> {
     @Query("SELECT p FROM Pago p WHERE p.id = :id")
     Optional<Pago> buscarPorIdConBloqueo(@Param("id") Long id);
 
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT p FROM Pago p WHERE p.pedido.id = :pedidoId")
+    Optional<Pago> buscarPorPedidoIdConBloqueo(@Param("pedidoId") Long pedidoId);
+
     @Query("""
             SELECT COUNT(p.id) AS cantidadCobros,
                    SUM(CASE WHEN p.metodoPago = org.esfe.easymenu.modelos.MetodoPago.EFECTIVO

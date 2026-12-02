@@ -3,7 +3,10 @@ package org.esfe.easymenu.controladores;
 import jakarta.validation.Valid;
 import org.esfe.easymenu.dtos.CrearPedidoRequestDTO;
 import org.esfe.easymenu.dtos.PedidoResponseDTO;
+import org.esfe.easymenu.dtos.SolicitarReembolsoRequestDTO;
+import org.esfe.easymenu.dtos.SolicitudReembolsoResponseDTO;
 import org.esfe.easymenu.modelos.EstadoPedido;
+import org.esfe.easymenu.servicios.interfaces.IPagoService;
 import org.esfe.easymenu.servicios.interfaces.PedidoService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
@@ -11,6 +14,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.security.Principal;
 
 @RestController
 @RequestMapping("/api/pedidos")
@@ -18,6 +22,9 @@ public class PedidoController {
 
     @Autowired
     private PedidoService pedidoService;
+
+    @Autowired
+    private IPagoService pagoService;
 
     @PostMapping
     public ResponseEntity<PedidoResponseDTO> crear(
@@ -90,6 +97,15 @@ public class PedidoController {
         pedidoService.cancelarPedidoPorCodigo(codigoCorto);
 
         return ResponseEntity.noContent().build();
+    }
+
+    @PostMapping("/{id}/solicitar-reembolso")
+    public ResponseEntity<SolicitudReembolsoResponseDTO> solicitarReembolso(
+            @PathVariable Long id,
+            @Valid @RequestBody SolicitarReembolsoRequestDTO solicitud,
+            Principal principal) {
+        return ResponseEntity.ok(
+                pagoService.solicitarReembolso(id, solicitud, principal.getName()));
     }
 
 }

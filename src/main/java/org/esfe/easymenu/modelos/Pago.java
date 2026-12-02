@@ -52,6 +52,19 @@ public class Pago {
     @Column(length = MAX_MOTIVO_REEMBOLSO_LENGTH)
     private String motivoReembolso;
 
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "detalle_faltante_id")
+    private DetallePedido detalleFaltante;
+
+    @Column(name = "motivo_solicitud_reembolso", length = MAX_MOTIVO_REEMBOLSO_LENGTH)
+    private String motivoSolicitudReembolso;
+
+    @Column(name = "solicitado_por", length = 150)
+    private String solicitadoPor;
+
+    @Column(name = "fecha_solicitud_reembolso")
+    private LocalDateTime fechaSolicitudReembolso;
+
     @PrePersist
     public void prePersist() {
         this.fechaHora = LocalDateTime.now();
