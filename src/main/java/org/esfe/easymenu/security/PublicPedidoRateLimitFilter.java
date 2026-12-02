@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Enumeration;
 import java.util.StringJoiner;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
@@ -27,8 +28,10 @@ public class PublicPedidoRateLimitFilter extends OncePerRequestFilter {
 
     static final int MAX_REQUESTS_PER_WINDOW = 60;
     static final int MAX_CREATE_REQUESTS_PER_WINDOW = 30;
+    static final int MAX_LOGIN_ATTEMPTS_PER_WINDOW = 5;
     private static final long DEFAULT_WINDOW_MILLIS = 60_000;
     private static final int MAX_CLIENTS = 10_000;
+    static final int MAX_RATE_LIMIT_BUCKETS = MAX_CLIENTS * 3;
     private static final int MAX_FORWARDED_ADDRESSES = 10;
     private static final int MAX_FORWARDED_HEADER_LENGTH = 512;
     private static final Pattern CONSULTA_PUBLICA =
@@ -39,16 +42,22 @@ public class PublicPedidoRateLimitFilter extends OncePerRequestFilter {
     private static final Pattern IPV6 = Pattern.compile("[0-9a-fA-F:.]+");
 
     private final ObjectMapper objectMapper;
+    private final int loginLimit;
+    private final long loginWindowMillis;
     private final int createLimit;
     private final int publicLimit;
     private final long windowMillis;
     private final List<Cidr> trustedProxies;
     private final ConcurrentHashMap<String, Window> windows = new ConcurrentHashMap<>();
+    private final AtomicInteger bucketCount = new AtomicInteger();
     private final AtomicLong requestCount = new AtomicLong();
+    private final AtomicLong lastCapacityCleanupMillis = new AtomicLong();
 
     public PublicPedidoRateLimitFilter(ObjectMapper objectMapper) {
         this(
                 objectMapper,
+                MAX_LOGIN_ATTEMPTS_PER_WINDOW,
+                DEFAULT_WINDOW_MILLIS,
                 MAX_CREATE_REQUESTS_PER_WINDOW,
                 MAX_REQUESTS_PER_WINDOW,
                 DEFAULT_WINDOW_MILLIS,
@@ -63,10 +72,33 @@ public class PublicPedidoRateLimitFilter extends OncePerRequestFilter {
             long windowMillis,
             List<String> trustedProxyCidrs
     ) {
-        if (createLimit < 1 || publicLimit < 1 || windowMillis < 1) {
+        this(
+                objectMapper,
+                MAX_LOGIN_ATTEMPTS_PER_WINDOW,
+                DEFAULT_WINDOW_MILLIS,
+                createLimit,
+                publicLimit,
+                windowMillis,
+                trustedProxyCidrs
+        );
+    }
+
+    PublicPedidoRateLimitFilter(
+            ObjectMapper objectMapper,
+            int loginLimit,
+            long loginWindowMillis,
+            int createLimit,
+            int publicLimit,
+            long windowMillis,
+            List<String> trustedProxyCidrs
+    ) {
+        if (loginLimit < 1 || loginWindowMillis < 1
+                || createLimit < 1 || publicLimit < 1 || windowMillis < 1) {
             throw new IllegalArgumentException("Los límites y la ventana deben ser mayores que cero");
         }
         this.objectMapper = objectMapper;
+        this.loginLimit = loginLimit;
+        this.loginWindowMillis = loginWindowMillis;
         this.createLimit = createLimit;
         this.publicLimit = publicLimit;
         this.windowMillis = windowMillis;
@@ -78,6 +110,10 @@ public class PublicPedidoRateLimitFilter extends OncePerRequestFilter {
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
+        if ("POST".equals(request.getMethod())
+                && "/api/auth/login".equals(request.getServletPath())) {
+            return false;
+        }
         String path = request.getServletPath();
         return !("POST".equals(request.getMethod()) && "/api/pedidos".equals(path))
                 && !("GET".equals(request.getMethod())
@@ -102,12 +138,20 @@ public class PublicPedidoRateLimitFilter extends OncePerRequestFilter {
             return;
         }
 
+        boolean loginRequest = "POST".equals(request.getMethod())
+                && "/api/auth/login".equals(request.getServletPath());
         boolean createRequest = "POST".equals(request.getMethod());
-        int limit = createRequest ? createLimit : publicLimit;
-        String bucket = createRequest ? "crear" : "consulta";
+        int limit = loginRequest
+                ? loginLimit
+                : createRequest ? createLimit : publicLimit;
+        long requestWindowMillis = loginRequest ? loginWindowMillis : windowMillis;
+        String bucket = loginRequest
+                ? "login"
+                : createRequest ? "crear" : "consulta";
         LimitDecision decision = permitRequest(
                 clientAddress + ":" + bucket,
                 limit,
+                requestWindowMillis,
                 System.currentTimeMillis()
         );
         if (!decision.allowed()) {
@@ -123,26 +167,43 @@ public class PublicPedidoRateLimitFilter extends OncePerRequestFilter {
         filterChain.doFilter(request, response);
     }
 
-    private LimitDecision permitRequest(String key, int limit, long now) {
-        if (!windows.containsKey(key) && windows.size() >= MAX_CLIENTS * 2) {
-            removeExpiredWindows(now);
-            if (windows.size() >= MAX_CLIENTS * 2) {
-                return new LimitDecision(false, retryAfterSeconds(windowMillis));
+    private LimitDecision permitRequest(
+            String key,
+            int limit,
+            long requestWindowMillis,
+            long now
+    ) {
+        if (bucketCount.get() >= MAX_RATE_LIMIT_BUCKETS) {
+            long lastCleanup = lastCapacityCleanupMillis.get();
+            if ((lastCleanup == 0 || now - lastCleanup >= 1_000)
+                    && lastCapacityCleanupMillis.compareAndSet(lastCleanup, now)) {
+                removeExpiredWindows(now);
             }
         }
 
         AtomicReference<LimitDecision> decisionRef = new AtomicReference<>();
         windows.compute(key, (address, current) -> {
-            Window active = current == null || now - current.startedAtMillis() >= windowMillis
-                    ? new Window(now, 0)
+            if (current == null && !reserveBucket()) {
+                decisionRef.set(new LimitDecision(
+                        false,
+                        retryAfterSeconds(earliestWindowExpiry(now))));
+                return null;
+            }
+            Window active = current == null
+                    || now - current.startedAtMillis() >= requestWindowMillis
+                    ? new Window(now, 0, requestWindowMillis)
                     : current;
             if (active.requestCount() >= limit) {
-                long remaining = windowMillis - (now - active.startedAtMillis());
+                long remaining = active.windowMillis() - (now - active.startedAtMillis());
                 decisionRef.set(new LimitDecision(false, retryAfterSeconds(remaining)));
                 return active;
             }
             decisionRef.set(new LimitDecision(true, 0));
-            return new Window(active.startedAtMillis(), active.requestCount() + 1);
+            return new Window(
+                    active.startedAtMillis(),
+                    active.requestCount() + 1,
+                    requestWindowMillis
+            );
         });
 
         if ((requestCount.incrementAndGet() & 255) == 0) {
@@ -156,8 +217,33 @@ public class PublicPedidoRateLimitFilter extends OncePerRequestFilter {
     }
 
     private void removeExpiredWindows(long now) {
-        windows.entrySet().removeIf(entry ->
-                now - entry.getValue().startedAtMillis() >= windowMillis);
+        windows.forEach((key, window) -> {
+            if (now - window.startedAtMillis() >= window.windowMillis()
+                    && windows.remove(key, window)) {
+                bucketCount.decrementAndGet();
+            }
+        });
+    }
+
+    private boolean reserveBucket() {
+        while (true) {
+            int current = bucketCount.get();
+            if (current >= MAX_RATE_LIMIT_BUCKETS) {
+                return false;
+            }
+            if (bucketCount.compareAndSet(current, current + 1)) {
+                return true;
+            }
+        }
+    }
+
+    private long earliestWindowExpiry(long now) {
+        return windows.values().stream()
+                .mapToLong(window -> Math.max(
+                        1,
+                        window.windowMillis() - (now - window.startedAtMillis())))
+                .min()
+                .orElse(loginWindowMillis);
     }
 
     private String resolveClientAddress(HttpServletRequest request) {
@@ -285,7 +371,7 @@ public class PublicPedidoRateLimitFilter extends OncePerRequestFilter {
     private record LimitDecision(boolean allowed, long retryAfterSeconds) {
     }
 
-    private record Window(long startedAtMillis, int requestCount) {
+    private record Window(long startedAtMillis, int requestCount, long windowMillis) {
     }
 
     private record Cidr(byte[] network, int prefixLength) {

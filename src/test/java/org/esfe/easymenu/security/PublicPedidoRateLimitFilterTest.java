@@ -7,8 +7,15 @@ import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 
 import java.util.List;
+import java.util.ArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PublicPedidoRateLimitFilterTest {
 
@@ -99,6 +106,168 @@ class PublicPedidoRateLimitFilterTest {
 
         assertEquals(429, limitada.getStatus());
         assertEquals("60", limitada.getHeader("Retry-After"));
+    }
+
+    @Test
+    void limitaIntentosDeLoginPorClienteYDevuelveRetryAfter() throws Exception {
+        PublicPedidoRateLimitFilter filter = new PublicPedidoRateLimitFilter(
+                new ObjectMapper().findAndRegisterModules(),
+                1,
+                60_000,
+                30,
+                60,
+                60_000,
+                List.of("10.0.0.0/8"));
+
+        assertEquals(200, perform(
+                filter,
+                "192.0.2.40",
+                "POST",
+                "/api/auth/login",
+                "192.0.2.41"
+        ).getStatus());
+
+        MockHttpServletResponse limited = perform(
+                filter,
+                "192.0.2.40",
+                "POST",
+                "/api/auth/login",
+                "192.0.2.42"
+        );
+
+        assertEquals(429, limited.getStatus());
+        assertEquals("60", limited.getHeader("Retry-After"));
+        assertEquals(200, perform(
+                filter,
+                "192.0.2.43",
+                "POST",
+                "/api/auth/login"
+        ).getStatus());
+    }
+
+    @Test
+    void identificaElClienteDeLoginTrasUnProxyConfiable() throws Exception {
+        PublicPedidoRateLimitFilter filter = new PublicPedidoRateLimitFilter(
+                new ObjectMapper().findAndRegisterModules(),
+                1,
+                60_000,
+                30,
+                60,
+                60_000,
+                List.of("10.0.0.0/8"));
+
+        assertEquals(200, perform(
+                filter,
+                "10.1.2.3",
+                "POST",
+                "/api/auth/login",
+                "192.0.2.50"
+        ).getStatus());
+        assertEquals(429, perform(
+                filter,
+                "10.1.2.4",
+                "POST",
+                "/api/auth/login",
+                "192.0.2.50"
+        ).getStatus());
+    }
+
+    @Test
+    void aplicaElLimiteDeLoginDeFormaAtomicaBajoConcurrencia() throws Exception {
+        int maxAttempts = 5;
+        int concurrentRequests = 24;
+        PublicPedidoRateLimitFilter filter = new PublicPedidoRateLimitFilter(
+                new ObjectMapper().findAndRegisterModules(),
+                maxAttempts,
+                60_000,
+                30,
+                60,
+                60_000,
+                List.of());
+        ExecutorService executor = Executors.newFixedThreadPool(concurrentRequests);
+        CountDownLatch ready = new CountDownLatch(concurrentRequests);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<Integer>> results = new ArrayList<>();
+
+        try {
+            for (int i = 0; i < concurrentRequests; i++) {
+                results.add(executor.submit(() -> {
+                    ready.countDown();
+                    start.await();
+                    return perform(
+                            filter,
+                            "192.0.2.60",
+                            "POST",
+                            "/api/auth/login").getStatus();
+                }));
+            }
+
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            start.countDown();
+
+            int allowed = 0;
+            int limited = 0;
+            for (Future<Integer> result : results) {
+                int status = result.get(5, TimeUnit.SECONDS);
+                if (status == 200) {
+                    allowed++;
+                } else if (status == 429) {
+                    limited++;
+                }
+            }
+
+            assertEquals(maxAttempts, allowed);
+            assertEquals(concurrentRequests - maxAttempts, limited);
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void mantieneAcotadoElNumeroDeClientesInclusoConDireccionesDiferentes() throws Exception {
+        PublicPedidoRateLimitFilter filter = new PublicPedidoRateLimitFilter(
+                new ObjectMapper().findAndRegisterModules(),
+                1,
+                600_000,
+                30,
+                60,
+                600_000,
+                List.of());
+
+        for (int i = 0; i < PublicPedidoRateLimitFilter.MAX_RATE_LIMIT_BUCKETS; i++) {
+            String clientAddress = "198.18." + (i / 256) + "." + (i % 256);
+            assertEquals(200, perform(
+                    filter,
+                    clientAddress,
+                    "POST",
+                    "/api/auth/login").getStatus());
+        }
+
+        assertEquals(429, perform(
+                filter,
+                "198.19.0.1",
+                "POST",
+                "/api/auth/login").getStatus());
+    }
+
+    @Test
+    void restableceIntentosCuandoLaVentanaDeLoginExpira() throws Exception {
+        PublicPedidoRateLimitFilter filter = new PublicPedidoRateLimitFilter(
+                new ObjectMapper().findAndRegisterModules(),
+                1,
+                30,
+                30,
+                60,
+                30,
+                List.of());
+
+        assertEquals(200, perform(filter, "192.0.2.61", "POST", "/api/auth/login").getStatus());
+        assertEquals(429, perform(filter, "192.0.2.61", "POST", "/api/auth/login").getStatus());
+
+        Thread.sleep(75);
+
+        assertEquals(200, perform(filter, "192.0.2.61", "POST", "/api/auth/login").getStatus());
     }
 
     @Test

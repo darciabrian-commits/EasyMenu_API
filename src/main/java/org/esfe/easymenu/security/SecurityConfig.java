@@ -23,7 +23,10 @@ import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
 import java.util.Arrays;
+import java.net.URI;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 @Configuration
 @EnableWebSecurity
@@ -188,9 +191,11 @@ public class SecurityConfig {
     }
 
     @Bean
-    public CorsConfigurationSource corsConfigurationSource() {
+    public CorsConfigurationSource corsConfigurationSource(
+            @Value("${easymenu.cors.allowed-origins:}") String configuredOrigins) {
         CorsConfiguration configuration = new CorsConfiguration();
 
+        configuration.setAllowedOrigins(parseAllowedOrigins(configuredOrigins));
         configuration.setAllowedOriginPatterns(Arrays.asList(
                 "https://*.app.github.dev",
                 "http://localhost:*",
@@ -226,9 +231,51 @@ public class SecurityConfig {
         return source;
     }
 
+    private static List<String> parseAllowedOrigins(String configuredOrigins) {
+        if (configuredOrigins == null || configuredOrigins.isBlank()) {
+            return List.of();
+        }
+
+        Set<String> origins = new LinkedHashSet<>();
+        for (String configuredOrigin : configuredOrigins.split(",", -1)) {
+            String origin = configuredOrigin.trim();
+            if (origin.isEmpty()) {
+                continue;
+            }
+
+            URI uri;
+            try {
+                uri = URI.create(origin);
+            } catch (IllegalArgumentException exception) {
+                throw new IllegalArgumentException("Origen CORS no válido", exception);
+            }
+
+            String scheme = uri.getScheme();
+            int port = uri.getPort();
+            if (origin.contains("*")
+                    || (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))
+                    || uri.getHost() == null
+                    || uri.getRawUserInfo() != null
+                    || (uri.getRawPath() != null && !uri.getRawPath().isEmpty())
+                    || uri.getRawQuery() != null
+                    || uri.getRawFragment() != null
+                    || (port != -1 && (port < 1 || port > 65535))) {
+                throw new IllegalArgumentException(
+                        "Cada origen CORS debe ser una URL HTTP(S) exacta, sin ruta ni comodines");
+            }
+
+            origins.add(origin);
+        }
+        return List.copyOf(origins);
+    }
+
     @Bean
     public PublicPedidoRateLimitFilter publicPedidoRateLimitFilter(
             ObjectMapper objectMapper,
+            @Value("${easymenu.rate-limit.login.max-attempts:5}")
+            int loginLimit,
+            @Value("${easymenu.rate-limit.login.window-seconds:60}")
+            long loginWindowSeconds,
             @Value("${easymenu.rate-limit.pedido-creacion.max-requests:30}")
             int createLimit,
             @Value("${easymenu.rate-limit.pedido-publico.max-requests:60}")
@@ -244,6 +291,8 @@ public class SecurityConfig {
 
         return new PublicPedidoRateLimitFilter(
                 objectMapper,
+                loginLimit,
+                Math.multiplyExact(loginWindowSeconds, 1000),
                 createLimit,
                 publicLimit,
                 Math.multiplyExact(windowSeconds, 1000),

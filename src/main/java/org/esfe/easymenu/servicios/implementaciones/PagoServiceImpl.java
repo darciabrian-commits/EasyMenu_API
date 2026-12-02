@@ -124,6 +124,10 @@ public class PagoServiceImpl implements IPagoService {
         }
 
         String motivoNormalizado = motivo.trim();
+        if (motivoNormalizado.length() > Pago.MAX_MOTIVO_REEMBOLSO_LENGTH) {
+            throw new ReglaNegocioException(
+                    "El motivo del reembolso no puede superar 255 caracteres");
+        }
         pago.setFechaReembolso(LocalDateTime.now());
         pago.setEstado(EstadoPago.REEMBOLSADO);
         pago.setMotivoReembolso(motivoNormalizado);

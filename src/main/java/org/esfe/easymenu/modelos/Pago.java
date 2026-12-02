@@ -1,6 +1,7 @@
 package org.esfe.easymenu.modelos;
 
 import jakarta.persistence.*;
+import jakarta.validation.constraints.Size;
 import lombok.*;
 
 import java.math.BigDecimal;
@@ -13,6 +14,8 @@ import java.time.LocalDateTime;
 @NoArgsConstructor
 @AllArgsConstructor
 public class Pago {
+
+    public static final int MAX_MOTIVO_REEMBOLSO_LENGTH = 255;
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -45,7 +48,8 @@ public class Pago {
     @Column(nullable = true)
     private LocalDateTime fechaReembolso;
 
-    @Column(length = 255)
+    @Size(max = MAX_MOTIVO_REEMBOLSO_LENGTH)
+    @Column(length = MAX_MOTIVO_REEMBOLSO_LENGTH)
     private String motivoReembolso;
 
     @PrePersist

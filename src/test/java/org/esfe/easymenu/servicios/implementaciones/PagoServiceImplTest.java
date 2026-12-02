@@ -229,6 +229,20 @@ class PagoServiceImplTest {
     }
 
     @Test
+    void rechazaMotivoDeReembolsoQueSuperaElLimitePersistido() {
+        Pago pago = pago(EstadoPago.COMPLETADO);
+        prepararPagoParaReembolso(pago);
+
+        assertThrows(ReglaNegocioException.class,
+                () -> pagoService.reembolsarPago(
+                        1L,
+                        "x".repeat(Pago.MAX_MOTIVO_REEMBOLSO_LENGTH + 1)));
+
+        verify(pedidoRepository, never()).save(any(Pedido.class));
+        verify(pagoRepository, never()).save(any(Pago.class));
+    }
+
+    @Test
     void pagoInexistenteProduceNoEncontrado() {
         when(pagoRepository.buscarPedidoIdPorPagoId(404L)).thenReturn(Optional.empty());
 

@@ -27,6 +27,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -151,6 +152,50 @@ class ResumenVentasEndpointAuthorizationTest {
                 .andExpect(status().isBadRequest());
 
         verifyNoInteractions(pagoService);
+    }
+
+    @Test
+    void motivoDeReembolsoMayorA255CaracteresDevuelve400() throws Exception {
+        mockMvc.perform(patch("/api/pagos/9/reembolsar")
+                        .param("motivo", "x".repeat(256))
+                        .header("Authorization", bearer(tokenFor(RolUsuario.ADMINISTRADOR))))
+                .andExpect(status().isBadRequest());
+
+        verifyNoInteractions(pagoService);
+    }
+
+    @Test
+    void motivoDeReembolsoFaltanteOVacioDevuelve400() throws Exception {
+        String adminToken = bearer(tokenFor(RolUsuario.ADMINISTRADOR));
+
+        mockMvc.perform(patch("/api/pagos/9/reembolsar")
+                        .header("Authorization", adminToken))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(patch("/api/pagos/9/reembolsar")
+                        .header("Authorization", adminToken)
+                        .param("motivo", "   "))
+                .andExpect(status().isBadRequest());
+
+        verifyNoInteractions(pagoService);
+    }
+
+    @Test
+    void motivoDeReembolsoDe255CaracteresConservaElContrato() throws Exception {
+        String motivo = "x".repeat(255);
+        PagoDTO pago = new PagoDTO();
+        pago.setId(9L);
+        pago.setEstado(EstadoPago.REEMBOLSADO);
+        pago.setMotivoReembolso(motivo);
+        when(pagoService.reembolsarPago(9L, motivo)).thenReturn(pago);
+
+        mockMvc.perform(patch("/api/pagos/9/reembolsar")
+                        .param("motivo", motivo)
+                        .header("Authorization", bearer(tokenFor(RolUsuario.ADMINISTRADOR))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.motivoReembolso").value(motivo));
+
+        verify(pagoService).reembolsarPago(9L, motivo);
     }
 
     private String tokenFor(RolUsuario role) {

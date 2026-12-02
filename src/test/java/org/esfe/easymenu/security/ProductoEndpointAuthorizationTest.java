@@ -15,6 +15,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.security.core.userdetails.User;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.context.TestPropertySource;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -24,13 +25,16 @@ import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @WebMvcTest(ProductoController.class)
 @AutoConfigureMockMvc
+@TestPropertySource(properties = "easymenu.cors.allowed-origins=https://web.example.test")
 @Import({
         SecurityConfig.class,
         JwtFilter.class,
@@ -71,6 +75,48 @@ class ProductoEndpointAuthorizationTest {
 
         verify(productoService).obtenerTodos();
         verify(productoService).obtenerDisponibles();
+    }
+
+    @Test
+    void preflightPermiteOrigenesDeDesarrolloYProduccionConHeaderJwt() throws Exception {
+        for (String origin : List.of(
+                "https://web.example.test",
+                "http://localhost:3000",
+                "https://codespace.app.github.dev")) {
+            mockMvc.perform(options("/api/productos")
+                            .header("Origin", origin)
+                            .header("Access-Control-Request-Method", "POST")
+                            .header("Access-Control-Request-Headers", "authorization,content-type"))
+                    .andExpect(status().isOk())
+                    .andExpect(header().string("Access-Control-Allow-Origin", origin))
+                    .andExpect(header().string(
+                            "Access-Control-Allow-Headers",
+                            org.hamcrest.Matchers.containsString("authorization")));
+        }
+
+        mockMvc.perform(options("/api/productos")
+                        .header("Origin", "https://unlisted.example.test")
+                        .header("Access-Control-Request-Method", "POST")
+                        .header("Access-Control-Request-Headers", "authorization,content-type"))
+                .andExpect(status().isForbidden())
+                .andExpect(header().doesNotExist("Access-Control-Allow-Origin"));
+    }
+
+    @Test
+    void origenCorsConfiguradoPuedeUsarJwtEnRutaProtegida() throws Exception {
+        when(productoService.crear(any())).thenReturn(producto());
+
+        mockMvc.perform(post("/api/productos")
+                        .header("Origin", "https://web.example.test")
+                        .header("Authorization", bearer(tokenFor(RolUsuario.ADMINISTRADOR)))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(REQUEST_PRODUCTO))
+                .andExpect(status().isCreated())
+                .andExpect(header().string(
+                        "Access-Control-Allow-Origin",
+                        "https://web.example.test"));
+
+        verify(productoService).crear(any());
     }
 
     @Test
